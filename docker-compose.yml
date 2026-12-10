@@ -31,6 +31,21 @@ services:
       timeout: 5s
       retries: 5
 
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: taskflow_rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   migrate:
     image: migrate/migrate
     volumes:
@@ -64,6 +79,8 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ""
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      RABBITMQ_QUEUE: "task_events"
       JWT_SECRET: "supersecretproductionkeychangeme_32bytes_long"
       JWT_EXPIRATION_HOURS: 24
     depends_on:
@@ -71,8 +88,28 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
+
+  worker:
+    build:
+      context: .
+      dockerfile: dockerfile
+    image: taskflow-api:latest
+    container_name: taskflow_worker
+    restart: unless-stopped
+    entrypoint: ["/app/taskflow-worker"]
+    healthcheck:
+      disable: true
+    environment:
+      APP_ENV: production
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      RABBITMQ_QUEUE: "task_events"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
 
   prometheus:
     image: prom/prometheus:v2.51.0
@@ -109,5 +146,6 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  rabbitmq_data:
   prometheus_data:
   grafana_data:

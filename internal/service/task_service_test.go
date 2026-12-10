@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/blockaryan/taskflow/internal/model"
+	"github.com/blockaryan/taskflow/internal/queue"
 	"github.com/blockaryan/taskflow/internal/repository"
 	"github.com/blockaryan/taskflow/internal/service"
 )
@@ -145,7 +146,7 @@ func TestCreateTask(t *testing.T) {
 			mockRepo := new(MockTaskRepository)
 			tc.setupMock(mockRepo)
 
-			taskSvc := service.NewTaskService(mockRepo, nil)
+			taskSvc := service.NewTaskService(mockRepo, nil, nil)
 			task, err := taskSvc.CreateTask(ctx, testUserID, tc.title, tc.description, tc.priority)
 
 			if tc.expectedErr != nil {
@@ -181,7 +182,7 @@ func TestGetTask(t *testing.T) {
 
 		mockRepo.On("GetByID", mock.Anything, testTaskID, testUserID).Return(expectedTask, nil)
 
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 		task, err := taskSvc.GetTask(ctx, testTaskID, testUserID)
 
 		assert.NoError(t, err)
@@ -193,7 +194,7 @@ func TestGetTask(t *testing.T) {
 		mockRepo := new(MockTaskRepository)
 		mockRepo.On("GetByID", mock.Anything, testTaskID, testUserID).Return(nil, repository.ErrTaskNotFound)
 
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 		task, err := taskSvc.GetTask(ctx, testTaskID, testUserID)
 
 		assert.ErrorIs(t, err, repository.ErrTaskNotFound)
@@ -264,7 +265,7 @@ func TestListTasks(t *testing.T) {
 			mockRepo := new(MockTaskRepository)
 			tc.setupMock(mockRepo)
 
-			taskSvc := service.NewTaskService(mockRepo, nil)
+			taskSvc := service.NewTaskService(mockRepo, nil, nil)
 			tasks, err := taskSvc.ListTasks(ctx, testUserID, tc.status, tc.page, tc.pageSize)
 
 			if tc.expectedErr != nil {
@@ -289,7 +290,7 @@ func TestUpdateTaskStatus(t *testing.T) {
 		mockRepo := new(MockTaskRepository)
 		mockRepo.On("UpdateStatus", mock.Anything, testTaskID, testUserID, model.StatusInProgress).Return(nil)
 
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 		err := taskSvc.UpdateTaskStatus(ctx, testTaskID, testUserID, model.StatusInProgress)
 
 		assert.NoError(t, err)
@@ -298,7 +299,7 @@ func TestUpdateTaskStatus(t *testing.T) {
 
 	t.Run("Failure: invalid status string", func(t *testing.T) {
 		mockRepo := new(MockTaskRepository)
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 
 		err := taskSvc.UpdateTaskStatus(ctx, testTaskID, testUserID, "completed")
 		assert.ErrorIs(t, err, service.ErrInvalidTaskStatus)
@@ -308,7 +309,7 @@ func TestUpdateTaskStatus(t *testing.T) {
 		mockRepo := new(MockTaskRepository)
 		mockRepo.On("UpdateStatus", mock.Anything, testTaskID, testUserID, model.StatusDone).Return(repository.ErrTaskNotFound)
 
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 		err := taskSvc.UpdateTaskStatus(ctx, testTaskID, testUserID, model.StatusDone)
 
 		assert.ErrorIs(t, err, repository.ErrTaskNotFound)
@@ -326,7 +327,7 @@ func TestDeleteTask(t *testing.T) {
 		mockRepo := new(MockTaskRepository)
 		mockRepo.On("Delete", mock.Anything, testTaskID, testUserID).Return(nil)
 
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 		err := taskSvc.DeleteTask(ctx, testTaskID, testUserID)
 
 		assert.NoError(t, err)
@@ -337,10 +338,110 @@ func TestDeleteTask(t *testing.T) {
 		mockRepo := new(MockTaskRepository)
 		mockRepo.On("Delete", mock.Anything, testTaskID, testUserID).Return(repository.ErrTaskNotFound)
 
-		taskSvc := service.NewTaskService(mockRepo, nil)
+		taskSvc := service.NewTaskService(mockRepo, nil, nil)
 		err := taskSvc.DeleteTask(ctx, testTaskID, testUserID)
 
 		assert.ErrorIs(t, err, repository.ErrTaskNotFound)
 		mockRepo.AssertExpectations(t)
+	})
+}
+
+// MockTaskEventPublisher implements queue.TaskEventPublisher for unit testing.
+type MockTaskEventPublisher struct {
+	mock.Mock
+}
+
+func (m *MockTaskEventPublisher) PublishTaskEvent(ctx context.Context, event queue.TaskEvent) error {
+	args := m.Called(ctx, event)
+	return args.Error(0)
+}
+
+func (m *MockTaskEventPublisher) Close() error {
+	args := m.Called()
+	return args.Error(0)
+}
+
+func TestTaskService_QueueEventPublishing(t *testing.T) {
+	ctx := context.Background()
+	testUserID := uuid.New()
+	testTaskID := uuid.New()
+
+	t.Run("CreateTask publishes task.created event", func(t *testing.T) {
+		mockRepo := new(MockTaskRepository)
+		mockPub := new(MockTaskEventPublisher)
+
+		mockRepo.On("Create", mock.Anything, mock.AnythingOfType("*model.Task")).Return(nil)
+		mockPub.On("PublishTaskEvent", mock.Anything, mock.MatchedBy(func(ev queue.TaskEvent) bool {
+			return ev.EventType == queue.EventTaskCreated &&
+				ev.UserID == testUserID &&
+				ev.Title == "Learn RabbitMQ" &&
+				ev.Priority == model.PriorityHigh &&
+				ev.Status == model.StatusTodo &&
+				ev.EventID != uuid.Nil
+		})).Return(nil)
+
+		taskSvc := service.NewTaskService(mockRepo, nil, mockPub)
+		task, err := taskSvc.CreateTask(ctx, testUserID, "Learn RabbitMQ", "Start slow", model.PriorityHigh)
+
+		assert.NoError(t, err)
+		assert.NotNil(t, task)
+		mockRepo.AssertExpectations(t)
+		mockPub.AssertExpectations(t)
+	})
+
+	t.Run("CreateTask fails open if queue publish returns error", func(t *testing.T) {
+		mockRepo := new(MockTaskRepository)
+		mockPub := new(MockTaskEventPublisher)
+
+		mockRepo.On("Create", mock.Anything, mock.AnythingOfType("*model.Task")).Return(nil)
+		mockPub.On("PublishTaskEvent", mock.Anything, mock.AnythingOfType("queue.TaskEvent")).
+			Return(errors.New("rabbitmq channel closed"))
+
+		taskSvc := service.NewTaskService(mockRepo, nil, mockPub)
+		task, err := taskSvc.CreateTask(ctx, testUserID, "Resilient Task", "", model.PriorityMedium)
+
+		assert.NoError(t, err)
+		assert.NotNil(t, task)
+		mockRepo.AssertExpectations(t)
+		mockPub.AssertExpectations(t)
+	})
+
+	t.Run("UpdateTaskStatus publishes task.status_updated event", func(t *testing.T) {
+		mockRepo := new(MockTaskRepository)
+		mockPub := new(MockTaskEventPublisher)
+
+		mockRepo.On("UpdateStatus", mock.Anything, testTaskID, testUserID, model.StatusDone).Return(nil)
+		mockPub.On("PublishTaskEvent", mock.Anything, mock.MatchedBy(func(ev queue.TaskEvent) bool {
+			return ev.EventType == queue.EventTaskStatusUpdated &&
+				ev.TaskID == testTaskID &&
+				ev.UserID == testUserID &&
+				ev.Status == model.StatusDone
+		})).Return(nil)
+
+		taskSvc := service.NewTaskService(mockRepo, nil, mockPub)
+		err := taskSvc.UpdateTaskStatus(ctx, testTaskID, testUserID, model.StatusDone)
+
+		assert.NoError(t, err)
+		mockRepo.AssertExpectations(t)
+		mockPub.AssertExpectations(t)
+	})
+
+	t.Run("DeleteTask publishes task.deleted event", func(t *testing.T) {
+		mockRepo := new(MockTaskRepository)
+		mockPub := new(MockTaskEventPublisher)
+
+		mockRepo.On("Delete", mock.Anything, testTaskID, testUserID).Return(nil)
+		mockPub.On("PublishTaskEvent", mock.Anything, mock.MatchedBy(func(ev queue.TaskEvent) bool {
+			return ev.EventType == queue.EventTaskDeleted &&
+				ev.TaskID == testTaskID &&
+				ev.UserID == testUserID
+		})).Return(nil)
+
+		taskSvc := service.NewTaskService(mockRepo, nil, mockPub)
+		err := taskSvc.DeleteTask(ctx, testTaskID, testUserID)
+
+		assert.NoError(t, err)
+		mockRepo.AssertExpectations(t)
+		mockPub.AssertExpectations(t)
 	})
 }
