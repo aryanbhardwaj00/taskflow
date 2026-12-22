@@ -165,17 +165,23 @@ func TestPostgresTaskRepository_UpdateStatus_AndDelete(t *testing.T) {
 	require.NoError(t, repo.Create(ctx, task))
 
 	t.Run("Failure: stranger cannot update task status", func(t *testing.T) {
-		err := repo.UpdateStatus(ctx, task.ID, stranger.ID, model.StatusInProgress)
+		err := repo.UpdateStatus(ctx, task.ID, stranger.ID, model.StatusInProgress, nil)
 		assert.ErrorIs(t, err, repository.ErrTaskNotFound)
 	})
 
-	t.Run("Success: owner updates task status", func(t *testing.T) {
-		err := repo.UpdateStatus(ctx, task.ID, user.ID, model.StatusInProgress)
+	t.Run("Success: owner updates task status with optimistic version", func(t *testing.T) {
+		v1 := task.Version
+		err := repo.UpdateStatus(ctx, task.ID, user.ID, model.StatusInProgress, &v1)
 		require.NoError(t, err)
 
 		updated, err := repo.GetByID(ctx, task.ID, user.ID)
 		require.NoError(t, err)
 		assert.Equal(t, model.StatusInProgress, updated.Status)
+		assert.Equal(t, v1+1, updated.Version)
+
+		// Reusing stale v1 returns ErrVersionConflict
+		err = repo.UpdateStatus(ctx, task.ID, user.ID, model.StatusDone, &v1)
+		assert.ErrorIs(t, err, repository.ErrVersionConflict)
 	})
 
 	t.Run("Failure: stranger cannot delete task", func(t *testing.T) {

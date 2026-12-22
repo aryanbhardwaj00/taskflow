@@ -1,0 +1,19 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: taskflow-worker-scaler
+spec:
+  scaleTargetRef:
+    name: taskflow-worker
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  pollingInterval: 15
+  cooldownPeriod: 60
+  triggers:
+    - type: rabbitmq
+      metadata:
+        protocol: amqp
+        queueName: task_events
+        mode: QueueLength
+        value: "10"
+        host: "amqp://guest:guest@rabbitmq:5672/"

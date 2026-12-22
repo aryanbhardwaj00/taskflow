@@ -7,6 +7,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go)](https://golang.org)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?style=flat-square&logo=postgresql)](https://www.postgresql.org)
 [![Redis](https://img.shields.io/badge/Redis-7-DC382D?style=flat-square&logo=redis)](https://redis.io)
+[![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3.13-FF6600?style=flat-square&logo=rabbitmq)](https://www.rabbitmq.com)
 [![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED?style=flat-square&logo=docker)](https://www.docker.com)
 [![Kubernetes](https://img.shields.io/badge/Kubernetes-Orchestrated-326CE5?style=flat-square&logo=kubernetes)](https://kubernetes.io)
 [![Prometheus](https://img.shields.io/badge/Prometheus-Monitoring-E6522C?style=flat-square&logo=prometheus)](https://prometheus.io)
@@ -14,7 +15,7 @@
 [![CI Pipeline](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?style=flat-square&logo=githubactions)](https://github.com)
 [![AWS](https://img.shields.io/badge/AWS-EC2_Deployed-FF9900?style=flat-square&logo=amazonwebservices)](https://aws.amazon.com)
 
-A production-style task orchestration backend built with **Go**, **PostgreSQL**, and **Redis**, engineered according to **Clean Architecture** principles. Designed for high throughput, sub-millisecond read caching, distributed rate limiting, and zero-trust security.
+A production-style distributed task orchestration backend built with **Go**, **PostgreSQL**, **Redis**, and **RabbitMQ**, engineered according to **Clean Architecture** principles. Designed for high throughput, transactional outbox event reliability, HTTP idempotency, sub-millisecond read caching, distributed rate limiting, and zero-trust security.
 
 </div>
 
@@ -28,28 +29,44 @@ TaskFlow enforces strict separation of concerns using **Layered Clean Architectu
                     ┌─────────────────────────┐
                     │    HTTP Client / Web    │
                     └───────────┬─────────────┘
-                                │
+                                │ (X-Request-ID, Idempotency-Key, Bearer JWT)
                                 ▼
                     ┌─────────────────────────┐
                     │  Gin HTTP Routing Layer │
+                    │ - RequestID + slog      │
                     │ - RateLimiter (Redis)   │
                     │ - AuthMiddleware (JWT)  │
+                    │ - Idempotency (SETNX)   │
                     └───────────┬─────────────┘
                                 │
                                 ▼
                     ┌─────────────────────────┐
                     │ Business Logic Service  │
                     │ (AuthService, TaskSvc)  │
-                    └───────┬─────────┬───────┘
-                            │         │
-             ┌──────────────┘         └─────────────┐
-             ▼                                      ▼
-┌─────────────────────────┐            ┌─────────────────────────┐
-│     PostgreSQL 16       │            │         Redis 7         │
-│ - Durable Source of Truth│           │ - Cache-Aside (<1ms)    │
-│ - pgxpool Connection Pool│           │ - Refresh Token Storage │
-│ - Versioned Migrations  │            │ - Distributed Rate Limit│
-└─────────────────────────┘            └─────────────────────────┘
+                    └──┬────────┬─────────┬───┘
+                       │        │         │
+          ┌────────────┘        │         └────────────┐
+          ▼                     ▼                      ▼
+┌───────────────────┐ ┌──────────────────┐  ┌─────────────────────────┐
+│   PostgreSQL 16   │ │     Redis 7      │  │   Outbox Relay (API)    │
+│ - tasks/users     │ │ - Cache-Aside    │  │ - FOR UPDATE SKIP LOCKED│
+│ - outbox_events   │ │ - Lua Auth RTR   │  └───────────┬─────────────┘
+│ - task_audit_logs │ │ - Rate Limiting  │              │
+└─────────▲─────────┘ │ - Idempotency    │              ▼
+          │           └──────────────────┘  ┌─────────────────────────┐
+          │                                 │  RabbitMQ 3.13 (AMQP)   │
+          │                                 │ - Topic: taskflow.events│
+          │                                 │ - Delay Queues (.retry) │
+          │                                 │ - DLQ (.dlq)            │
+          │                                 └───────────┬─────────────┘
+          │                                             │
+          │         ┌─────────────────────────┐         │
+          └─────────┤   TaskFlow Worker       │◄────────┘
+                    │ - Idempotent Audit Logs │
+                    │ - Welcome Email & Alerts│
+                    │ - Overdue Task Sweeper  │
+                    │ - Metrics (:8081)       │
+                    └─────────────────────────┘
 ```
 
 ---
@@ -67,10 +84,10 @@ TaskFlow enforces strict separation of concerns using **Layered Clean Architectu
 - **Throttling Rules:** Configured for 5 req/min on `/auth` routes and 10 req/min on `/tasks` routes, returning `HTTP 429 Too Many Requests`.
 
 ### 3. Dual-Token Authentication & Refresh Token Rotation (RTR)
-- **Stateless Access Tokens:** 15-minute expiration HMAC-SHA256 (HS256) JWTs passed in `Authorization: Bearer <token>`.
-- **Stateful Refresh Tokens:** 7-day cryptographic tokens stored in Redis (`refreshtoken:<token> -> userID`).
-- **Token Theft Detection (RTR):** Single-use refresh tokens are rotated upon exchange. Attempted replay of an invalidated token triggers immediate revocation of all active sessions for that user.
-- **Idempotent Logout:** Terminates Redis sessions and safely returns `200 OK` on repeated requests.
+- **Stateless Access Tokens:** 15-minute expiration HMAC-SHA256 (HS256) JWTs (`JWT_ACCESS_TOKEN_TTL`) carrying `user_id`, `session_id`, `email`, and `role` claims in `Authorization: Bearer <token>`.
+- **Hashed Refresh Tokens & Token Families:** 7-day (`JWT_REFRESH_TOKEN_TTL`) cryptographic tokens hashed with SHA-256 before storage in Redis (`auth:rt:<sha256>` + `auth:session:<sessionID>`) with a 30-day (`JWT_SESSION_TTL`) absolute session lifetime.
+- **Atomic Rotation & Replay Detection (RTR):** Redis Lua scripts atomically validate and rotate single-use refresh tokens within their session family. Replay of an already-used refresh token immediately revokes that session family while leaving independent sessions untouched.
+- **Idempotent Logout:** Atomically revokes the associated session family in Redis and safely returns `200 OK` on repeated requests.
 
 ### 4. Object-Level Authorization (IDOR Defense)
 - Enforces strict ownership at the SQL query boundary (`WHERE id = $1 AND user_id = $2`).
@@ -82,16 +99,27 @@ TaskFlow enforces strict separation of concerns using **Layered Clean Architectu
 - **Defense in Depth:** Container executes under an unprivileged non-root user (`appuser:10001`).
 - **Automated CI:** GitHub Actions workflow executes `go vet`, table-driven unit tests, and Docker container verification on every Pull Request.
 
-### 6. Full-Stack Observability (Prometheus & Grafana)
-- **Golden Signals Instrumentation:** Custom Gin middleware measuring request rates (`http_requests_total`), latency distribution (`http_request_duration_seconds` histogram), and active concurrency (`http_requests_in_flight` gauge).
+### 6. Full-Stack Observability (`slog`, Prometheus & Grafana)
+- **Structured Correlation Logging:** Standard `log/slog` JSON logs carrying `X-Request-ID` across HTTP API handlers, Outbox Relay polls, RabbitMQ event payloads, and async Worker consumers.
+- **Golden Signals & Worker Instrumentation:** Custom Gin middleware (`http_requests_total`, `http_request_duration_seconds`, `http_requests_in_flight`) plus worker metrics on `:8081` (`taskflow_worker_events_processed_total`, `taskflow_worker_event_duration_seconds`, `taskflow_outbox_events_relayed_total`).
 - **Cardinality Explosion Defense:** Leverages `c.FullPath()` to record parameterized routes (`/api/v1/tasks/:id`) instead of raw UUIDs, preventing time-series memory bloat.
-- **Zero-Config Visualization:** Automated Grafana provisioning on port `3000` with pre-wired Prometheus data source on port `9090`.
+- **Zero-Config Visualization:** Automated Grafana provisioning on port `3000` with pre-wired Prometheus data source on port `9090` and auto-loaded `TaskFlow Production Overview` dashboard.
 
 ### 7. Cloud-Native Kubernetes Orchestration (`k8s/`)
-- **Self-Healing Deployments:** Replicated Pods (`replicas: 2`) with autonomous recovery within seconds upon failure.
-- **Zero-Downtime Rolling Updates:** Dual probes (`readinessProbe` & `livenessProbe`) testing `/health` ensure traffic is only routed to fully initialized instances.
-- **Decoupled Service Discovery:** `ClusterIP` and `NodePort` abstraction layers routing traffic seamlessly across dynamic, ephemeral Pod IPs.
-- **Noisy Neighbor Defense:** Explicit CPU and memory resource requests (`50m / 64Mi`) and limits (`200m / 128Mi`).
+- **Self-Healing & Autoscaling:** Replicated API Pods (`k8s/hpa.yaml` scaling `2 -> 8` on CPU) and Worker Pods (`k8s/keda-worker-scaledobject.yaml` scaling `1 -> 10` on RabbitMQ `task_events` depth).
+- **Zero-Downtime Rolling Updates:** Dual probes (`readinessProbe` & `livenessProbe`) testing `/health` on both API (`:8080`) and Worker (`:8081`).
+- **Externalized Config & Service Discovery:** `ConfigMap`, `Secret`, `ClusterIP`, and `NodePort` abstraction layers across PostgreSQL, Redis, RabbitMQ, API, and Worker.
+- **Noisy Neighbor Defense:** Explicit CPU and memory resource requests and limits on every workload.
+
+### 8. Transactional Outbox & RabbitMQ Event Pipeline
+- **Dual-Write Elimination:** Domain writes (`tasks`, `users`) and `outbox_events` rows commit atomically inside a single PostgreSQL transaction (`PostgresTransactor.WithinTx`).
+- **Concurrent Relay:** Background `outbox.Relay` polls pending rows with `FOR UPDATE SKIP LOCKED`, claims batches without holding DB locks over AMQP I/O, and recovers stale claims automatically.
+- **Topic Exchange, Delay Queues & DLQ:** `taskflow.events` routes `task.#` (`task_events`) and `user.#` (`user_events`); transient failures back off through TTL+DLX delay queues (`5s -> 15s -> 30s`) before routing to `.dlq`.
+- **Idempotent Audit Trail & Overdue Sweeper:** Worker persists immutable `task_audit_logs` via `ON CONFLICT (event_id) DO NOTHING` and runs a `SKIP LOCKED` overdue task reminder sweep (`due_at`).
+
+### 9. HTTP Idempotency & Optimistic Concurrency Control
+- **HTTP Retry Safety (`Idempotency-Key`):** Redis `SETNX` middleware on `POST /api/v1/tasks` prevents duplicate task creation on client retries, returning `X-Idempotent-Replayed: true` (or `409 Conflict` if in-flight).
+- **Optimistic Locking (`version` CAS):** `PATCH /api/v1/tasks/:id/status` supports optional `version` checks, returning `409 Conflict` on concurrent stale updates.
 
 ---
 
@@ -100,23 +128,27 @@ TaskFlow enforces strict separation of concerns using **Layered Clean Architectu
 ```text
 .
 ├── cmd/
-│   └── api/                    # Application entry point (main.go), server timeouts & graceful shutdown
-├── grafana/                    # Automated Grafana datasource provisioning
+│   ├── api/                    # API entry point, outbox relay, timeouts & graceful shutdown
+│   └── worker/                 # Async RabbitMQ consumer, overdue sweeper & :8081 metrics server
+├── grafana/                    # Automated Grafana datasource & dashboard provisioning
 ├── internal/
 │   ├── config/                 # 12-Factor App environment configuration & startup validation
-│   ├── handler/                # HTTP transport handlers & JSON DTO binding
-│   ├── infra/                  # Infrastructure drivers (pgxpool PostgreSQL, go-redis)
-│   ├── middleware/             # Gin middlewares (Auth, RateLimiter, RBAC, Prometheus metrics)
-│   ├── model/                  # Domain entities (User, Task) and typed constants
-│   ├── repository/             # Data access interfaces & PostgreSQL implementations
-│   └── service/                # Business logic, cache-aside management & token rotation
-├── k8s/                        # Kubernetes manifests (Deployments, Services, Configs)
+│   ├── handler/                # HTTP transport handlers (auth, tasks, audit, health)
+│   ├── infra/                  # Infrastructure drivers (pgxpool, go-redis, slog logger)
+│   ├── middleware/             # Gin middlewares (RequestID, Auth, RateLimiter, Idempotency, Metrics)
+│   ├── model/                  # Domain entities (User, Task, OutboxEvent, TaskAuditLog)
+│   ├── outbox/                 # Transactional outbox background relay worker
+│   ├── queue/                  # RabbitMQ topic exchange, TTL+DLX delay queues, DLQ & metrics
+│   ├── repository/             # Data access interfaces, SQL tx manager & Postgres/Redis impls
+│   └── service/                # Business logic, cache-aside management, RTR & atomic outbox writes
+├── k8s/                        # Kubernetes manifests (Deployments, HPA, KEDA, ConfigMap, Secrets)
+├── loadtest/                   # k6 load-testing script & benchmark instructions
 ├── migrations/                 # Idempotent versioned SQL migration scripts
 ├── .github/workflows/          # GitHub Actions CI pipeline
-├── docker-compose.yml          # Local multi-service orchestration with health-checks
-├── Dockerfile                  # Production multi-stage Alpine build
-├── prometheus.yml              # Prometheus scrape configuration
-└── docs/                       # Architecture Decision Records (ADRs)
+├── docker-compose.yml          # Local multi-service orchestration (Postgres, Redis, RabbitMQ, API, Worker)
+├── dockerfile                  # Production multi-stage Alpine build (API + Worker binaries)
+├── prometheus.yml              # Prometheus scrape configuration (API + Worker)
+└── docs/                       # Architecture Decision Records (ADRs) & Chaos Engineering Playbook
 ```
 
 ---
@@ -139,10 +171,11 @@ docker compose up -d --build
 This single command:
 1. Provisions **PostgreSQL 16** with persistent data volumes.
 2. Provisions **Redis 7** with health check probes.
-3. Executes automated **SQL migrations** via `golang-migrate`.
-4. Compiles and starts the **TaskFlow Go API** on `http://localhost:8080`.
-5. Starts **Prometheus** on `http://localhost:9090` (scraping metrics every 15s).
-6. Starts **Grafana** on `http://localhost:3000` (pre-provisioned with Prometheus).
+3. Provisions **RabbitMQ 3.13** (`5672` AMQP, `15672` Management UI: `guest` / `guest`).
+4. Executes automated **SQL migrations** via `golang-migrate`.
+5. Compiles and starts the **TaskFlow Go API** on `http://localhost:8080` and **TaskFlow Worker** on `http://localhost:8081`.
+6. Starts **Prometheus** on `http://localhost:9090` (scraping API + Worker every 15s).
+7. Starts **Grafana** on `http://localhost:3000` (auto-provisioned with Prometheus & `TaskFlow Production Overview` dashboard).
 
 ### 3. Verify Health & Observability
 ```bash
@@ -189,7 +222,7 @@ TaskFlow incorporates a dual-layer testing strategy:
 ### 1. Run In-Memory Unit Tests & Mocks
 Fast, deterministic tests executing in milliseconds without external dependencies:
 ```bash
-go test -v ./internal/service/... ./internal/middleware/...
+go test -v ./internal/service/... ./internal/middleware/... ./internal/handler/... ./internal/queue/... ./internal/outbox/...
 ```
 
 ### 2. Run Live PostgreSQL Integration Tests
@@ -197,6 +230,10 @@ Requires PostgreSQL running. Uses Go build tags and table truncate isolation:
 ```bash
 go test -tags=integration -v ./internal/repository/...
 ```
+
+### 3. Run k6 Load Tests & Chaos Drills
+- Load tests: see [loadtest/README.md](loadtest/README.md) (`k6 run loadtest/k6-taskflow.js`)
+- Failure-injection drills: see [Chaos & System Design Playbook](docs/chaos-and-sd-playbook.md)
 
 ---
 
@@ -211,14 +248,16 @@ go test -tags=integration -v ./internal/repository/...
 | `POST` | `/api/v1/auth/logout` | Public | Idempotently invalidate active session in Redis |
 | `GET` | `/api/v1/auth/me` | Bearer | Retrieve authenticated user profile |
 
-### Task Management Endpoints
+### Task Management & Audit Endpoints
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `POST` | `/api/v1/tasks` | Bearer | Create a new task (`title`, `status`, `priority`) |
-| `GET` | `/api/v1/tasks` | Bearer | List user tasks (`?status=todo&limit=10&offset=0`) |
+| `POST` | `/api/v1/tasks` | Bearer | Create a new task (`title`, `status`, `priority`, optional `due_at`; supports `Idempotency-Key`) |
+| `GET` | `/api/v1/tasks` | Bearer | List user tasks (`?status=todo&q=search&overdue=true&page=1&limit=10`) |
 | `GET` | `/api/v1/tasks/:id` | Bearer | Get task by ID (Cached in Redis) |
-| `PATCH` | `/api/v1/tasks/:id/status` | Bearer | Update task status & invalidate Redis cache |
+| `PATCH` | `/api/v1/tasks/:id/status` | Bearer | Update task status (optional `version` CAS returning `409 Conflict`) & invalidate Redis cache |
 | `DELETE` | `/api/v1/tasks/:id` | Bearer | Delete task & evict from Redis cache |
+| `GET` | `/api/v1/audit` | Bearer | List user's async task audit history (`?page=1&limit=20`) |
+| `GET` | `/api/v1/tasks/:id/audit` | Bearer | List async audit history for a task (including deleted tasks) |
 
 ### Admin Endpoints
 | Method | Endpoint | Auth | Description |
@@ -231,3 +270,4 @@ go test -tags=integration -v ./internal/repository/...
 
 Key architectural trade-offs and decisions are formally recorded in:
 - [Engineering Decisions Log](docs/engineering-decisions.md)
+- [Chaos & System Design Playbook](docs/chaos-and-sd-playbook.md)

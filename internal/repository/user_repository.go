@@ -45,7 +45,7 @@ func (r *PostgresUserRepository) Create(ctx context.Context, user *model.User) e
             RETURNING id, created_at, updated_at;
         `
 
-	err := r.db.Pool.QueryRow(
+	err := getExecutor(ctx, r.db.Pool).QueryRow(
 		ctx,
 		query,
 		user.Email,

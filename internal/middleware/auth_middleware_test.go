@@ -66,6 +66,7 @@ func TestAuthMiddleware(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	testUserID := uuid.New()
+	testSessionID := uuid.New()
 
 	testCases := []struct {
 		name           string
@@ -102,9 +103,10 @@ func TestAuthMiddleware(t *testing.T) {
 			authHeader: "Bearer valid-jwt-token",
 			setupMock: func(mockAuth *MockAuthService) {
 				mockAuth.On("ValidateToken", "valid-jwt-token").Return(&service.UserClaims{
-					UserID: testUserID,
-					Email:  "ryan@example.com",
-					Role:   "member",
+					UserID:    testUserID,
+					SessionID: testSessionID,
+					Email:     "ryan@example.com",
+					Role:      "member",
 				}, nil)
 			},
 			expectedStatus: http.StatusOK,
@@ -123,8 +125,10 @@ func TestAuthMiddleware(t *testing.T) {
 
 			// 2. Add a dummy downstream route to verify if the request gets through
 			var capturedUserID uuid.UUID
+			var capturedSessionID uuid.UUID
 			router.GET("/protected-test", func(c *gin.Context) {
 				capturedUserID, _ = middleware.GetUserID(c)
+				capturedSessionID, _ = middleware.GetSessionID(c)
 				c.JSON(http.StatusOK, gin.H{"status": "ok"})
 			})
 
@@ -143,6 +147,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 			if tc.expectInCtx {
 				assert.Equal(t, testUserID, capturedUserID)
+				assert.Equal(t, testSessionID, capturedSessionID)
 			}
 
 			mockAuth.AssertExpectations(t)
