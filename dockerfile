@@ -16,11 +16,12 @@ RUN go mod download
 # Copy the entire source tree
 COPY . .
 
-# Compile a static, stripped binary:
+# Compile static, stripped binaries for API and background worker:
 # - CGO_ENABLED=0 : fully static binary, no libc dependency
 # - GOOS=linux     : target Linux OS
 # - -ldflags="-s -w": strip debug symbols and DWARF to reduce size
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/taskflow-api ./cmd/api
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/taskflow-api ./cmd/api && \
+    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/taskflow-worker ./cmd/worker
 
 # ==========================================
 # STAGE 2: Minimal Production Runtime
@@ -36,8 +37,9 @@ RUN addgroup -g 10001 -S appgroup && \
 
 WORKDIR /app
 
-# Copy the pre-compiled binary from the builder stage
+# Copy the pre-compiled binaries from the builder stage
 COPY --from=builder /app/taskflow-api /app/taskflow-api
+COPY --from=builder /app/taskflow-worker /app/taskflow-worker
 
 # Change ownership of binary to non-root user
 RUN chown -R appuser:appgroup /app

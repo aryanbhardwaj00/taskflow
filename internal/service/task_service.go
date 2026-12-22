@@ -14,6 +14,7 @@ import (
 
 	"github.com/blockaryan/taskflow/internal/infra"
 	"github.com/blockaryan/taskflow/internal/model"
+	"github.com/blockaryan/taskflow/internal/queue"
 	"github.com/blockaryan/taskflow/internal/repository"
 )
 
@@ -38,15 +39,35 @@ type TaskService interface {
 
 // taskService is the concrete implementation of TaskService.
 type taskService struct {
-	taskRepo repository.TaskRepository
-	redis    *infra.RedisClient
+	taskRepo  repository.TaskRepository
+	redis     *infra.RedisClient
+	publisher queue.TaskEventPublisher
 }
 
-// NewTaskService constructs a new TaskService with repository dependency injection.
-func NewTaskService(taskRepo repository.TaskRepository, redis *infra.RedisClient) TaskService {
+// NewTaskService constructs a new TaskService with repository, cache, and queue publisher dependencies.
+func NewTaskService(taskRepo repository.TaskRepository, redis *infra.RedisClient, publisher queue.TaskEventPublisher) TaskService {
 	return &taskService{
-		taskRepo: taskRepo,
-		redis:    redis,
+		taskRepo:  taskRepo,
+		redis:     redis,
+		publisher: publisher,
+	}
+}
+
+// publishTaskEvent emits a domain event to the message queue using a fail-open strategy.
+func (s *taskService) publishTaskEvent(
+	ctx context.Context,
+	eventType queue.EventType,
+	taskID, userID uuid.UUID,
+	title string,
+	status model.TaskStatus,
+	priority model.TaskPriority,
+) {
+	if s.publisher == nil {
+		return
+	}
+	event := queue.NewTaskEvent(eventType, taskID, userID, title, status, priority)
+	if err := s.publisher.PublishTaskEvent(ctx, event); err != nil {
+		log.Printf("QUEUE WARNING: failed to publish %s for task %s: %v\n", eventType, taskID, err)
 	}
 }
 
@@ -80,6 +101,8 @@ func (s *taskService) CreateTask(ctx context.Context, userID uuid.UUID, title, d
 	if err := s.taskRepo.Create(ctx, task); err != nil {
 		return nil, err
 	}
+
+	s.publishTaskEvent(ctx, queue.EventTaskCreated, task.ID, task.UserID, task.Title, task.Status, task.Priority)
 
 	return task, nil
 }
@@ -171,6 +194,9 @@ func (s *taskService) UpdateTaskStatus(
 		}
 	}
 
+	// 3. Emit task status updated event asynchronously
+	s.publishTaskEvent(ctx, queue.EventTaskStatusUpdated, taskID, userID, "", status, "")
+
 	return nil
 }
 
@@ -189,6 +215,9 @@ func (s *taskService) DeleteTask(ctx context.Context, taskID, userID uuid.UUID) 
 			log.Printf("CACHE INVALIDATED: removed task %s from Redis\n", taskID)
 		}
 	}
+
+	// 3. Emit task deleted event asynchronously
+	s.publishTaskEvent(ctx, queue.EventTaskDeleted, taskID, userID, "", "", "")
 
 	return nil
 }

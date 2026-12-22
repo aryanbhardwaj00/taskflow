@@ -15,10 +15,11 @@ import (
 // Config aggregates all configuration settings for TaskFlow.
 
 type Config struct {
-	App   AppConfig
-	DB    DBConfig
-	Redis RedisConfig
-	JWT   JWTConfig
+	App      AppConfig
+	DB       DBConfig
+	Redis    RedisConfig
+	RabbitMQ RabbitMQConfig
+	JWT      JWTConfig
 }
 
 type AppConfig struct {
@@ -42,6 +43,11 @@ type RedisConfig struct {
 	Host     string
 	Port     string
 	Password string
+}
+
+type RabbitMQConfig struct {
+	URL       string
+	QueueName string
 }
 
 type JWTConfig struct {
@@ -76,6 +82,10 @@ func Load() (*Config, error) {
 			Host:     getEnv("REDIS_HOST", "localhost"),
 			Port:     getEnv("REDIS_PORT", "6379"),
 			Password: getEnv("REDIS_PASSWORD", ""),
+		},
+		RabbitMQ: RabbitMQConfig{
+			URL:       getEnv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/"),
+			QueueName: getEnv("RABBITMQ_QUEUE", "task_events"),
 		},
 		JWT: JWTConfig{
 			Secret:          getEnv("JWT_SECRET", "default_dev_secret_change_in_production"),

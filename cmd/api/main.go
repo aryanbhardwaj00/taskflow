@@ -18,6 +18,7 @@ import (
 	"github.com/blockaryan/taskflow/internal/handler"
 	"github.com/blockaryan/taskflow/internal/infra"
 	"github.com/blockaryan/taskflow/internal/middleware"
+	"github.com/blockaryan/taskflow/internal/queue"
 	"github.com/blockaryan/taskflow/internal/repository"
 	"github.com/blockaryan/taskflow/internal/service"
 )
@@ -43,13 +44,25 @@ func main() {
 	}
 	defer redisClient.Close()
 
-	// 4. Initialize Repositories (Data Access Layer)
+	// 4. Initialize RabbitMQ publisher (fail-open if broker is unavailable)
+	var taskPublisher queue.TaskEventPublisher
+	if cfg.RabbitMQ.URL != "" {
+		rmqClient, err := queue.NewRabbitMQClient(cfg.RabbitMQ.URL, cfg.RabbitMQ.QueueName)
+		if err != nil {
+			log.Printf("Warning: RabbitMQ unavailable (%v); continuing without async event publishing\n", err)
+		} else {
+			taskPublisher = rmqClient
+			defer rmqClient.Close()
+		}
+	}
+
+	// 5. Initialize Repositories (Data Access Layer)
 	userRepo := repository.NewPostgresUserRepository(db)
 	taskRepo := repository.NewPostgresTaskRepository(db)
 
-	// 5. Initialize Services (Business Logic Layer)
+	// 6. Initialize Services (Business Logic Layer)
 	authService := service.NewAuthService(userRepo, cfg.JWT, redisClient)
-	taskService := service.NewTaskService(taskRepo, redisClient)
+	taskService := service.NewTaskService(taskRepo, redisClient, taskPublisher)
 
 	// 6. Initialize Handlers (Presentation Layer)
 	healthHandler := handler.NewHealthHandler()
