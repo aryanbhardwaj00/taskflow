@@ -193,6 +193,28 @@ func TestAuthHandler_Login(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 		mockAuth.AssertExpectations(t)
 	})
+
+	t.Run("Failure: 503 Service Unavailable when backend is down", func(t *testing.T) {
+		mockAuth := new(MockAuthService)
+		router := setupAuthRouter(mockAuth)
+
+		mockAuth.On("Login", mock.Anything, "ryan@example.com", "Password123!").
+			Return(nil, nil, service.ErrServiceUnavailable)
+
+		payload := handler.LoginRequest{
+			Email:    "ryan@example.com",
+			Password: "Password123!",
+		}
+		body, _ := json.Marshal(payload)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		mockAuth.AssertExpectations(t)
+	})
 }
 
 func TestAuthHandler_RefreshToken(t *testing.T) {
@@ -219,6 +241,44 @@ func TestAuthHandler_RefreshToken(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		mockAuth.AssertExpectations(t)
 	})
+
+	t.Run("Failure: 401 Unauthorized on reused or revoked refresh token", func(t *testing.T) {
+		mockAuth := new(MockAuthService)
+		router := setupAuthRouter(mockAuth)
+
+		mockAuth.On("RefreshToken", mock.Anything, "reused-token").
+			Return(nil, service.ErrRefreshTokenReused)
+
+		payload := handler.RefreshTokenRequest{RefreshToken: "reused-token"}
+		body, _ := json.Marshal(payload)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+		mockAuth.AssertExpectations(t)
+	})
+
+	t.Run("Failure: 503 Service Unavailable on Redis or DB outage", func(t *testing.T) {
+		mockAuth := new(MockAuthService)
+		router := setupAuthRouter(mockAuth)
+
+		mockAuth.On("RefreshToken", mock.Anything, "valid-refresh-token").
+			Return(nil, service.ErrServiceUnavailable)
+
+		payload := handler.RefreshTokenRequest{RefreshToken: "valid-refresh-token"}
+		body, _ := json.Marshal(payload)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		mockAuth.AssertExpectations(t)
+	})
 }
 
 func TestAuthHandler_Logout(t *testing.T) {
@@ -237,6 +297,24 @@ func TestAuthHandler_Logout(t *testing.T) {
 		router.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusOK, w.Code)
+		mockAuth.AssertExpectations(t)
+	})
+
+	t.Run("Failure: 503 Service Unavailable when Redis is down on logout", func(t *testing.T) {
+		mockAuth := new(MockAuthService)
+		router := setupAuthRouter(mockAuth)
+
+		mockAuth.On("Logout", mock.Anything, "some-refresh-token").Return(service.ErrServiceUnavailable)
+
+		payload := handler.LogoutRequest{RefreshToken: "some-refresh-token"}
+		body, _ := json.Marshal(payload)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 		mockAuth.AssertExpectations(t)
 	})
 }

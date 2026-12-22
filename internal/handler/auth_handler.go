@@ -120,11 +120,14 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	tokenPair, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
-		if errors.Is(err, service.ErrInvalidCredentials) {
+		switch {
+		case errors.Is(err, service.ErrInvalidCredentials):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid email or password"})
-			return
+		case errors.Is(err, service.ErrServiceUnavailable):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication service temporarily unavailable"})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to login"})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to login"})
 		return
 	}
 
@@ -155,9 +158,23 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 
 	tokenPair, err := h.authService.RefreshToken(c.Request.Context(), req.RefreshToken)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"error": "Invalid, expired, or already-used refresh token",
-		})
+		switch {
+		case errors.Is(err, service.ErrInvalidToken),
+			errors.Is(err, service.ErrTokenExpired),
+			errors.Is(err, service.ErrRefreshTokenReused),
+			errors.Is(err, service.ErrSessionRevoked):
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"error": "Invalid, expired, or revoked refresh token",
+			})
+		case errors.Is(err, service.ErrServiceUnavailable):
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": "Authentication service temporarily unavailable",
+			})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "Failed to refresh token",
+			})
+		}
 		return
 	}
 
@@ -181,7 +198,14 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	}
 
 	if err := h.authService.Logout(c.Request.Context(), req.RefreshToken); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to logout"})
+		switch {
+		case errors.Is(err, service.ErrInvalidToken):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid refresh token"})
+		case errors.Is(err, service.ErrServiceUnavailable):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication service temporarily unavailable"})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to logout"})
+		}
 		return
 	}
 
@@ -198,7 +222,14 @@ func (h *AuthHandler) Me(c *gin.Context) {
 
 	user, err := h.authService.GetProfile(c.Request.Context(), userID)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+		switch {
+		case errors.Is(err, repository.ErrUserNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+		case errors.Is(err, service.ErrServiceUnavailable):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication service temporarily unavailable"})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve user profile"})
+		}
 		return
 	}
 

@@ -12,6 +12,7 @@ import (
 
 const (
 	ContextUserIDKey    = "userID"
+	ContextSessionIDKey = "sessionID"
 	ContextUserEmailKey = "userEmail"
 	ContextUserRoleKey  = "userRole"
 )
@@ -55,6 +56,7 @@ func AuthMiddleware(authserive service.AuthService) gin.HandlerFunc {
 			return
 		}
 		c.Set(ContextUserIDKey, claims.UserID)
+		c.Set(ContextSessionIDKey, claims.SessionID)
 		c.Set(ContextUserEmailKey, claims.Email)
 		c.Set(ContextUserRoleKey, claims.Role)
 
@@ -76,6 +78,21 @@ func GetUserID(c *gin.Context) (uuid.UUID, error) {
 	}
 
 	return userID, nil
+}
+
+// GetSessionID extracts the authenticated session's UUID from the gin.Context.
+func GetSessionID(c *gin.Context) (uuid.UUID, error) {
+	val, exists := c.Get(ContextSessionIDKey)
+	if !exists {
+		return uuid.Nil, ErrUserNotInContext
+	}
+
+	sessionID, ok := val.(uuid.UUID)
+	if !ok {
+		return uuid.Nil, errors.New("invalid session ID type in context")
+	}
+
+	return sessionID, nil
 }
 
 // GetUserRole extracts the authenticated user's role from the gin.Context.

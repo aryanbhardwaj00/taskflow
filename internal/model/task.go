@@ -26,12 +26,15 @@ const (
 
 // Task represents a task item managed in TaskFlow.
 type Task struct {
-	ID          uuid.UUID    `json:"id"`
-	UserID      uuid.UUID    `json:"user_id"`
-	Title       string       `json:"title"`
-	Description string       `json:"description"`
-	Status      TaskStatus   `json:"status"`
-	Priority    TaskPriority `json:"priority"`
-	CreatedAt   time.Time    `json:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	ID             uuid.UUID    `json:"id"`
+	UserID         uuid.UUID    `json:"user_id"`
+	Title          string       `json:"title"`
+	Description    string       `json:"description"`
+	Status         TaskStatus   `json:"status"`
+	Priority       TaskPriority `json:"priority"`
+	Version        int          `json:"version"`
+	DueAt          *time.Time   `json:"due_at,omitempty"`
+	ReminderSentAt *time.Time   `json:"reminder_sent_at,omitempty"`
+	CreatedAt      time.Time    `json:"created_at"`
+	UpdatedAt      time.Time    `json:"updated_at"`
 }

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taskflow-config
+data:
+  APP_ENV: "production"
+  HTTP_PORT: "8080"
+  WORKER_METRICS_PORT: "8081"
+  DB_HOST: "postgres"
+  DB_PORT: "5432"
+  DB_NAME: "taskflow_db"
+  DB_SSLMODE: "disable"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  JWT_ACCESS_TOKEN_TTL: "15m"
+  JWT_REFRESH_TOKEN_TTL: "168h"
+  JWT_SESSION_TTL: "720h"
+  RABBITMQ_EXCHANGE: "taskflow.events"
+  RABBITMQ_TASK_QUEUE: "task_events"
+  RABBITMQ_USER_QUEUE: "user_events"
+  RABBITMQ_MAX_RETRIES: "3"

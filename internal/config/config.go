@@ -23,11 +23,12 @@ type Config struct {
 }
 
 type AppConfig struct {
-	Env          string
-	Port         string
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
-	IdleTimeout  time.Duration
+	Env               string
+	Port              string
+	WorkerMetricsPort string
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
 }
 
 type DBConfig struct {
@@ -46,13 +47,18 @@ type RedisConfig struct {
 }
 
 type RabbitMQConfig struct {
-	URL       string
-	QueueName string
+	URL           string
+	ExchangeName  string
+	TaskQueueName string
+	UserQueueName string
+	MaxRetries    int
 }
 
 type JWTConfig struct {
 	Secret          string
-	ExpirationHours int
+	AccessTokenTTL  time.Duration
+	RefreshTokenTTL time.Duration
+	SessionTTL      time.Duration
 }
 
 func Load() (*Config, error) {
@@ -64,11 +70,12 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		App: AppConfig{
-			Env:          getEnv("APP_ENV", "development"),
-			Port:         getEnv("HTTP_PORT", "8080"),
-			ReadTimeout:  10 * time.Second,
-			WriteTimeout: 10 * time.Second,
-			IdleTimeout:  60 * time.Second,
+			Env:               getEnv("APP_ENV", "development"),
+			Port:              getEnv("HTTP_PORT", "8080"),
+			WorkerMetricsPort: getEnv("WORKER_METRICS_PORT", "8081"),
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		},
 		DB: DBConfig{
 			Host:     getEnv("DB_HOST", "localhost"),
@@ -84,12 +91,17 @@ func Load() (*Config, error) {
 			Password: getEnv("REDIS_PASSWORD", ""),
 		},
 		RabbitMQ: RabbitMQConfig{
-			URL:       getEnv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/"),
-			QueueName: getEnv("RABBITMQ_QUEUE", "task_events"),
+			URL:           getEnv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/"),
+			ExchangeName:  getEnv("RABBITMQ_EXCHANGE", "taskflow.events"),
+			TaskQueueName: getEnv("RABBITMQ_TASK_QUEUE", getEnv("RABBITMQ_QUEUE", "task_events")),
+			UserQueueName: getEnv("RABBITMQ_USER_QUEUE", "user_events"),
+			MaxRetries:    getEnvAsInt("RABBITMQ_MAX_RETRIES", 3),
 		},
 		JWT: JWTConfig{
 			Secret:          getEnv("JWT_SECRET", "default_dev_secret_change_in_production"),
-			ExpirationHours: getEnvAsInt("JWT_EXPIRATION_HOURS", 24),
+			AccessTokenTTL:  getEnvAsDuration("JWT_ACCESS_TOKEN_TTL", 15*time.Minute),
+			RefreshTokenTTL: getEnvAsDuration("JWT_REFRESH_TOKEN_TTL", 7*24*time.Hour),
+			SessionTTL:      getEnvAsDuration("JWT_SESSION_TTL", 30*24*time.Hour),
 		},
 	}
 	// Validate critical configuration
@@ -102,6 +114,21 @@ func Load() (*Config, error) {
 
 // Validate checks that critical configuration values meet production requirements.
 func (c *Config) Validate() error {
+	if c.JWT.AccessTokenTTL <= 0 {
+		return errors.New("JWT_ACCESS_TOKEN_TTL must be a positive duration")
+	}
+	if c.JWT.RefreshTokenTTL <= 0 {
+		return errors.New("JWT_REFRESH_TOKEN_TTL must be a positive duration")
+	}
+	if c.JWT.SessionTTL <= 0 {
+		return errors.New("JWT_SESSION_TTL must be a positive duration")
+	}
+	if c.JWT.RefreshTokenTTL < c.JWT.AccessTokenTTL {
+		return errors.New("JWT_REFRESH_TOKEN_TTL must be greater than or equal to JWT_ACCESS_TOKEN_TTL")
+	}
+	if c.JWT.SessionTTL < c.JWT.RefreshTokenTTL {
+		return errors.New("JWT_SESSION_TTL must be greater than or equal to JWT_REFRESH_TOKEN_TTL")
+	}
 	if c.App.Env == "production" {
 		if c.JWT.Secret == "default_dev_secret_change_in_production" || len(c.JWT.Secret) < 32 {
 			return errors.New("JWT_SECRET must be at least 32 characters in production")
@@ -120,6 +147,21 @@ func getEnvAsInt(key string, defaultVal int) int {
 	if err != nil {
 		log.Printf("Warning: invalid integer for %s=%s, falling back to %d\n", key, valStr, defaultVal)
 		return defaultVal
+	}
+	return val
+}
+
+// Helper: read duration env var with a fallback default.
+// Returns 0 on invalid duration format so Validate() rejects misconfiguration.
+func getEnvAsDuration(key string, defaultVal time.Duration) time.Duration {
+	valStr := getEnv(key, "")
+	if valStr == "" {
+		return defaultVal
+	}
+	val, err := time.ParseDuration(valStr)
+	if err != nil {
+		log.Printf("Warning: invalid duration for %s=%q: %v\n", key, valStr, err)
+		return 0
 	}
 	return val
 }

@@ -26,8 +26,8 @@ type MockTaskService struct {
 	mock.Mock
 }
 
-func (m *MockTaskService) CreateTask(ctx context.Context, userID uuid.UUID, title, description string, priority model.TaskPriority) (*model.Task, error) {
-	args := m.Called(ctx, userID, title, description, priority)
+func (m *MockTaskService) CreateTask(ctx context.Context, userID uuid.UUID, title, description string, priority model.TaskPriority, dueAt *time.Time) (*model.Task, error) {
+	args := m.Called(ctx, userID, title, description, priority, dueAt)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -42,16 +42,16 @@ func (m *MockTaskService) GetTask(ctx context.Context, taskID, userID uuid.UUID)
 	return args.Get(0).(*model.Task), args.Error(1)
 }
 
-func (m *MockTaskService) ListTasks(ctx context.Context, userID uuid.UUID, status *model.TaskStatus, page, pageSize int) ([]model.Task, error) {
-	args := m.Called(ctx, userID, status, page, pageSize)
+func (m *MockTaskService) ListTasks(ctx context.Context, userID uuid.UUID, status *model.TaskStatus, search string, overdueOnly bool, page, pageSize int) ([]model.Task, error) {
+	args := m.Called(ctx, userID, status, search, overdueOnly, page, pageSize)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 	return args.Get(0).([]model.Task), args.Error(1)
 }
 
-func (m *MockTaskService) UpdateTaskStatus(ctx context.Context, taskID, userID uuid.UUID, status model.TaskStatus) error {
-	args := m.Called(ctx, taskID, userID, status)
+func (m *MockTaskService) UpdateTaskStatus(ctx context.Context, taskID, userID uuid.UUID, status model.TaskStatus, expectedVersion *int) error {
+	args := m.Called(ctx, taskID, userID, status, expectedVersion)
 	return args.Error(0)
 }
 
@@ -102,7 +102,7 @@ func TestTaskHandler_Create(t *testing.T) {
 			CreatedAt:   time.Now(),
 		}
 
-		mockSvc.On("CreateTask", mock.Anything, testUserID, "Test Task", "Test Description", model.PriorityMedium).
+		mockSvc.On("CreateTask", mock.Anything, testUserID, "Test Task", "Test Description", model.PriorityMedium, (*time.Time)(nil)).
 			Return(expectedTask, nil)
 
 		payload := handler.CreateTaskRequest{
@@ -203,7 +203,7 @@ func TestTaskHandler_List(t *testing.T) {
 		mockSvc := new(MockTaskService)
 		router := setupTaskRouter(mockSvc, &testUserID)
 
-		mockSvc.On("ListTasks", mock.Anything, testUserID, (*model.TaskStatus)(nil), 1, 10).
+		mockSvc.On("ListTasks", mock.Anything, testUserID, (*model.TaskStatus)(nil), "", false, 1, 10).
 			Return([]model.Task{
 				{ID: uuid.New(), Title: "Task 1"},
 			}, nil)
@@ -225,7 +225,7 @@ func TestTaskHandler_UpdateStatus(t *testing.T) {
 		mockSvc := new(MockTaskService)
 		router := setupTaskRouter(mockSvc, &testUserID)
 
-		mockSvc.On("UpdateTaskStatus", mock.Anything, testTaskID, testUserID, model.StatusDone).
+		mockSvc.On("UpdateTaskStatus", mock.Anything, testTaskID, testUserID, model.StatusDone, (*int)(nil)).
 			Return(nil)
 
 		payload := handler.UpdateTaskStatusRequest{Status: model.StatusDone}
@@ -240,11 +240,31 @@ func TestTaskHandler_UpdateStatus(t *testing.T) {
 		mockSvc.AssertExpectations(t)
 	})
 
+	t.Run("Failure: 409 Conflict on optimistic locking version mismatch", func(t *testing.T) {
+		mockSvc := new(MockTaskService)
+		router := setupTaskRouter(mockSvc, &testUserID)
+		v1 := 1
+
+		mockSvc.On("UpdateTaskStatus", mock.Anything, testTaskID, testUserID, model.StatusDone, &v1).
+			Return(repository.ErrVersionConflict)
+
+		payload := handler.UpdateTaskStatusRequest{Status: model.StatusDone, Version: &v1}
+		body, _ := json.Marshal(payload)
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/tasks/"+testTaskID.String()+"/status", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusConflict, w.Code)
+		mockSvc.AssertExpectations(t)
+	})
+
 	t.Run("Failure: 404 Not Found", func(t *testing.T) {
 		mockSvc := new(MockTaskService)
 		router := setupTaskRouter(mockSvc, &testUserID)
 
-		mockSvc.On("UpdateTaskStatus", mock.Anything, testTaskID, testUserID, model.StatusDone).
+		mockSvc.On("UpdateTaskStatus", mock.Anything, testTaskID, testUserID, model.StatusDone, (*int)(nil)).
 			Return(repository.ErrTaskNotFound)
 
 		payload := handler.UpdateTaskStatusRequest{Status: model.StatusDone}

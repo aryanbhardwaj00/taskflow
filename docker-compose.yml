@@ -80,9 +80,14 @@ services:
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ""
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
-      RABBITMQ_QUEUE: "task_events"
+      RABBITMQ_EXCHANGE: "taskflow.events"
+      RABBITMQ_TASK_QUEUE: "task_events"
+      RABBITMQ_USER_QUEUE: "user_events"
+      RABBITMQ_MAX_RETRIES: "3"
       JWT_SECRET: "supersecretproductionkeychangeme_32bytes_long"
-      JWT_EXPIRATION_HOURS: 24
+      JWT_ACCESS_TOKEN_TTL: "15m"
+      JWT_REFRESH_TOKEN_TTL: "168h"
+      JWT_SESSION_TTL: "720h"
     depends_on:
       postgres:
         condition: service_healthy
@@ -103,13 +108,29 @@ services:
     entrypoint: ["/app/taskflow-worker"]
     healthcheck:
       disable: true
+    ports:
+      - "8081:8081"
     environment:
       APP_ENV: production
+      WORKER_METRICS_PORT: "8081"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres123
+      DB_NAME: taskflow_db
+      DB_SSLMODE: disable
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
-      RABBITMQ_QUEUE: "task_events"
+      RABBITMQ_EXCHANGE: "taskflow.events"
+      RABBITMQ_TASK_QUEUE: "task_events"
+      RABBITMQ_USER_QUEUE: "user_events"
+      RABBITMQ_MAX_RETRIES: "3"
     depends_on:
+      postgres:
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   prometheus:
     image: prom/prometheus:v2.51.0
@@ -139,6 +160,7 @@ services:
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
       - grafana_data:/var/lib/grafana
     depends_on:
       - prometheus

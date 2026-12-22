@@ -303,3 +303,104 @@ Every entry follows this standardized format:
   2. Intentionally killed a running pod (`kubectl delete pod ...`); observed Kubernetes autonomously detect drift and spawn an identical replacement in $<4$ seconds.
   3. Scaled from 2 to 5 replicas in 2 seconds (`kubectl scale deployment taskflow-api --replicas=5`) and back down cleanly.
   4. Verified connectivity through `kubectl port-forward svc/taskflow-api 8080:8080` handling active requests.
+
+
+---
+
+## ADR-021: Hashed Refresh Tokens, Token Families, Atomic Lua Rotation & Strict HS256 JWT Validation
+
+- **Category:** Architectural Decision
+- **Problem / Context:** The initial refresh-token implementation stored raw tokens in Redis (`refreshtoken:<raw> -> userID`), performed non-atomic `GET` + `DEL` + `SET` rotation (creating a TOCTOU concurrency race), deleted used tokens immediately (preventing replay detection), and mapped all Redis errors to HTTP `401`.
+- **Selected Solution:**
+  - Introduced `AuthSessionRepository` (`internal/repository/auth_session_repository.go`) encapsulating Redis Hash schemas (`auth:session:<sessionID>` and `auth:rt:<sha256>`) and atomic Lua scripts for session creation, rotation, and revocation.
+  - Hashed opaque 256-bit `crypto/rand` refresh tokens with SHA-256 before storage/lookup.
+  - Retained consumed refresh tokens (`status = "used"`) until the absolute session expiration (`JWT_SESSION_TTL`, default `720h`) with a per-session rotation cap (`DefaultMaxSessionRotations = 1000`) to bound Redis memory.
+  - Enforced strict single-use rotation: replaying a consumed token atomically revokes only the compromised token family while keeping other user sessions active; clients must serialize refresh requests.
+  - Retained stateless HS256 JWT access-token validation (`JWT_ACCESS_TOKEN_TTL`, default `15m`) with `session_id` embedded, strict `HS256` algorithm enforcement, and explicit `503 Service Unavailable` mapping for Redis/PostgreSQL outages.
+- **Trade-offs:**
+  - Stateless access tokens remain valid until their 15-minute `exp` after logout or session revocation in exchange for zero Redis latency and availability coupling on protected API routes.
+  - Strict reuse detection means unserialized concurrent client refreshes or retries after dropped responses will revoke the session family.
+
+---
+
+## ADR-022: Asynchronous Messaging with RabbitMQ Topic Exchange, TTL+DLX Backoff & Dead-Letter Queues
+
+- **Category:** Architectural Decision
+- **Problem / Context:** Synchronous HTTP handlers should not block on side-effects (welcome emails, notifications, audit log persistence), and naive `Nack(requeue=true)` error handling creates infinite hot-loop retries on transient failures or poison-pill JSON payloads.
+- **Alternatives Considered:**
+  1. In-process Go channels / goroutines (lost on container restart or crash; no backpressure or persistence).
+  2. Apache Kafka (strong for high-throughput event streaming, but heavier broker/partition setup for task-queue semantics and lacks a built-in management UI).
+  3. RabbitMQ (`amqp091-go`) with a durable topic exchange, per-attempt TTL+DLX delay queues, and Dead-Letter Queues (DLQ).
+- **Selected Solution:**
+  - Declared durable topic exchange `taskflow.events` (`internal/queue/rabbitmq.go`) routing `task.#` (`task.created`, `task.status_updated`, `task.deleted`, `task.overdue`) to `task_events` and `user.#` (`user.registered`) to `user_events`.
+  - Configured `QoS(1)` fair dispatch and manual `Ack`/`Nack` in `cmd/worker/main.go`.
+  - Built non-blocking exponential backoff via TTL+DLX delay queues (`<queue>.retry.1` = 5s, `.retry.2` = 15s, `.retry.3` = 30s) returning expired messages to the main queue.
+  - Routed malformed payloads (`errMalformedPayload`) and messages exceeding `RABBITMQ_MAX_RETRIES` (default `3`) via `<queue>.dlx` into `<queue>.dlq`.
+- **Trade-offs:**
+  - Introduces broker operational dependency and eventual consistency for downstream side-effects, offset by durable queues, bounded retries, and DLQ isolation.
+- **Verification / Testing:** Unit-tested `ProcessDelivery` (`Ack`, delay-queue retry header progression `x-retry-count`, malformed payload DLQ routing, and exhausted retry DLQ routing) in `internal/queue/events_test.go`.
+
+---
+
+## ADR-023: Transactional Outbox Pattern & Concurrent Relay (`FOR UPDATE SKIP LOCKED`)
+
+- **Category:** Architectural Decision
+- **Problem / Context:** Writing to PostgreSQL and publishing to RabbitMQ in two separate steps creates the **dual-write problem**: if the API crashes or RabbitMQ drops right after `COMMIT`, the domain row exists in PostgreSQL with no corresponding queue event.
+- **Alternatives Considered:**
+  1. Direct best-effort publishing after DB commit (risks silent event loss during broker outages).
+  2. Distributed Two-Phase Commit / 2PC (unsupported between PostgreSQL and AMQP, adds high latency and coordinator complexity).
+  3. Transactional Outbox (`outbox_events` table + `FOR UPDATE SKIP LOCKED` background relay).
+- **Selected Solution:**
+  - Added migration `000004_create_outbox_events_table` (`event_id`, `aggregate_type`, `aggregate_id`, `event_type`, `payload`, `status`, `retry_count`, `next_attempt_at`, `claimed_at`, `published_at`).
+  - Implemented context-scoped `PostgresTransactor.WithinTx` and `DBExecutor` in `internal/repository/tx.go` so `TaskRepository`, `UserRepository`, and `OutboxRepository.Enqueue` commit atomically inside one PostgreSQL transaction.
+  - Implemented `outbox.Relay` (`internal/outbox/relay.go`) running in `cmd/api/main.go`, claiming batches via `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED)` (`status = 'processing'`) before publishing to RabbitMQ, reclaiming stale claims (`claimed_at < NOW() - 30s`), and backing off exponentially on relay failures.
+- **Why We Selected It:** Eliminates dual-write inconsistency without holding database row locks across RabbitMQ network calls and scales safely across multiple API instances.
+- **Verification / Testing:** Verified atomic outbox enqueueing and relay retry/publish state transitions in `internal/service/task_service_test.go` and `internal/outbox/relay_test.go`.
+
+---
+
+## ADR-024: Idempotent PostgreSQL Audit Trail & Decoupled Worker Persistence
+
+- **Category:** Architectural Decision
+- **Problem / Context:** Because the Transactional Outbox + RabbitMQ provide **at-least-once delivery**, duplicate event deliveries can occur after relay or worker restarts. Additionally, task audit logs must survive task deletion.
+- **Selected Solution:**
+  - Added migration `000003_create_task_audit_logs_table` with `event_id UUID NOT NULL UNIQUE` and intentionally omitted a foreign key from `task_id` to `tasks(id)` so `task.deleted` events and deleted-task histories remain intact.
+  - Implemented `PostgresAuditRepository.RecordTaskEvent` (`internal/repository/audit_repository.go`) using `INSERT ... ON CONFLICT (event_id) DO NOTHING` for idempotent writes.
+  - Exposed user-scoped read endpoints `GET /api/v1/audit` and `GET /api/v1/tasks/:id/audit` (`internal/handler/audit_handler.go`) enforcing `WHERE user_id = $2` IDOR protection.
+- **Verification / Testing:** Added handler unit tests (`internal/handler/audit_handler_test.go`) and integration tests (`internal/repository/audit_repository_test.go`) verifying duplicate `event_id` deduplication and IDOR isolation.
+
+---
+
+## ADR-025: HTTP Request Idempotency (`Idempotency-Key`) & Optimistic Locking (`version` CAS)
+
+- **Category:** Architectural Decision
+- **Problem / Context:** Network retries on `POST /api/v1/tasks` can create duplicate tasks, while concurrent `PATCH /api/v1/tasks/:id/status` requests risk silent lost updates.
+- **Selected Solution:**
+  - **HTTP Idempotency (`internal/middleware/idempotency_middleware.go`):** Wired onto `POST /api/v1/tasks`. Uses Redis `SETNX` (`idempotency:<userID>:<method>:<path>:<key>`) with a 30s `IN_PROGRESS` lock (`409 Conflict` on concurrent duplicates), caches `< 500` responses for 24h, replays cached responses with `X-Idempotent-Replayed: true`, deletes the lock on `>= 500` errors, and fails open if Redis is unavailable.
+  - **Optimistic Locking (`migrations/000005_enhance_tasks_domain`):** Added `version INT NOT NULL DEFAULT 1` to `tasks`. `PATCH /api/v1/tasks/:id/status` accepts optional `version`, enforces `WHERE id = $2 AND user_id = $3 AND version = $4`, increments `version = version + 1`, and maps `repository.ErrVersionConflict` to `HTTP 409 Conflict`.
+- **Verification / Testing:** Tested `IdempotencyMiddleware` replay and pass-through behavior via `miniredis` (`internal/middleware/idempotency_middleware_test.go`) and `409 Conflict` mapping in `internal/handler/task_handler_test.go` and `internal/service/task_service_test.go`.
+
+---
+
+## ADR-026: Structured Logging (`log/slog`), Correlation IDs, Worker Metrics & Grafana Dashboards
+
+- **Category:** Architectural Decision
+- **Problem / Context:** Unstructured `log.Printf` messages cannot be correlated across HTTP API requests, outbox relay polls, and async worker consumers, and `cmd/worker` previously lacked Prometheus instrumentation and pre-built Grafana dashboards.
+- **Selected Solution:**
+  - Added `infra.NewLogger` (`internal/infra/logger.go`) configuring Go `log/slog` (`JSONHandler` in production) and context-carried `request_id`.
+  - Added `RequestIDAndLogger` middleware (`internal/middleware/request_id_middleware.go`) setting/propagating `X-Request-ID` into `TaskEvent` and `UserEvent` payloads (`request_id`) for end-to-end log correlation.
+  - Added worker Prometheus metrics (`internal/queue/metrics.go`: `taskflow_worker_events_processed_total`, `taskflow_worker_event_duration_seconds`, `taskflow_outbox_events_relayed_total`) served on `WORKER_METRICS_PORT` (`8081`) alongside `/health`, scraped by `prometheus.yml`.
+  - Provisioned `grafana/provisioning/dashboards/dashboard.yml` and `taskflow-overview.json` so Grafana renders API, outbox, and worker panels automatically on boot.
+- **Verification / Testing:** Verified `X-Request-ID` generation and propagation in `internal/middleware/request_id_middleware_test.go`.
+
+---
+
+## ADR-027: Overdue Task Sweeper, `k6` Load Testing, Chaos Playbook & K8s Autoscaling (`HPA` + `KEDA`)
+
+- **Category:** Architectural Decision
+- **Problem / Context:** Production task backends need scheduled background sweeps without duplicate notifications across worker replicas, reproducible load benchmarks, failure-mode drills, and separate autoscaling triggers for API vs. queue workers.
+- **Selected Solution:**
+  - Added `due_at` and `reminder_sent_at` (`idx_tasks_overdue` partial index) in migration `000005`, search/overdue filters (`?q=...&overdue=true`) on `GET /api/v1/tasks`, and `runOverdueSweeper` in `cmd/worker/main.go` calling `ClaimOverdueTasks` (`FOR UPDATE SKIP LOCKED`) to emit `task.overdue` events once per overdue task.
+  - Added `loadtest/k6-taskflow.js` + `loadtest/README.md` benchmarking idempotent creates, cache-aside reads, and optimistic-locking conflict checks (`p(95) < 250ms`).
+  - Documented failure-injection drills in `docs/chaos-and-sd-playbook.md` (RabbitMQ outage recovery, HTTP idempotency replay, version conflict, DLQ routing).
+  - Externalized K8s env vars into `k8s/configmap.yaml` and `k8s/secret.yaml`, added `k8s/rabbitmq.yaml` and `k8s/worker-deployment.yaml`, added CPU-based `k8s/hpa.yaml` (`2 -> 8` API pods), and added queue-depth `k8s/keda-worker-scaledobject.yaml` (`1 -> 10` worker pods on `task_events` length).

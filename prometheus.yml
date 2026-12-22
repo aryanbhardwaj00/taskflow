@@ -7,5 +7,11 @@ scrape_configs:
   - job_name: 'taskflow-api'
     metrics_path: '/metrics'
     static_configs:
-      # 'api:8080' resolves via Docker internal DNS to the TaskFlow container
+      # 'api:8080' resolves via Docker internal DNS to the TaskFlow API container
       - targets: ['api:8080']
+
+  - job_name: 'taskflow-worker'
+    metrics_path: '/metrics'
+    static_configs:
+      # 'worker:8081' resolves via Docker internal DNS to the TaskFlow Worker metrics endpoint
+      - targets: ['worker:8081']
