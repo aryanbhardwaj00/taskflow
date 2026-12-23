@@ -79,3 +79,13 @@ func TestConfig_Load_DefaultsAndOverrides(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestConfig_LoadWorker_AllowsMissingJWTSecretInProduction(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("JWT_SECRET", "")
+	t.Setenv("RABBITMQ_URL", "amqp://guest:guest@rabbitmq:5672/")
+
+	cfg, err := config.LoadWorker()
+	require.NoError(t, err)
+	assert.Equal(t, "amqp://guest:guest@rabbitmq:5672/", cfg.RabbitMQ.URL)
+}
