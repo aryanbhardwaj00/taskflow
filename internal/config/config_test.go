@@ -14,6 +14,11 @@ func TestConfig_Validate_JWT(t *testing.T) {
 	baseCfg := func() *config.Config {
 		return &config.Config{
 			App: config.AppConfig{Env: "development"},
+			Ollama: config.OllamaConfig{
+				BaseURL: "http://localhost:11434",
+				Model:   "llama3.2:3b",
+				Timeout: 30 * time.Second,
+			},
 			JWT: config.JWTConfig{
 				Secret:          "test-secret-key-at-least-32-chars!!",
 				AccessTokenTTL:  15 * time.Minute,

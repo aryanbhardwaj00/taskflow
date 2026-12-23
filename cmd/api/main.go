@@ -71,8 +71,10 @@ func main() {
 	authSessionRepo := repository.NewRedisAuthSessionRepository(redisClient)
 
 	// 6. Initialize Services (Business Logic Layer)
+	ollamaClient := infra.NewHTTPOllamaClient(cfg.Ollama)
 	authService := service.NewAuthService(userRepo, cfg.JWT, authSessionRepo, userPublisher, txManager, outboxRepo)
 	taskService := service.NewTaskService(taskRepo, redisClient, taskPublisher, txManager, outboxRepo)
+	aiService := service.NewAIService(ollamaClient, cfg.Ollama.Timeout)
 
 	// 7. Start Transactional Outbox Relay in background
 	relayCtx, cancelRelay := context.WithCancel(context.Background())
@@ -91,6 +93,7 @@ func main() {
 	authHandler := handler.NewAuthHandler(authService)
 	taskHandler := handler.NewTaskHandler(taskService)
 	auditHandler := handler.NewAuditHandler(auditRepo)
+	aiHandler := handler.NewAIHandler(aiService)
 
 	// 9. Set Gin mode based on environment
 	if cfg.App.Env == "production" {
@@ -163,6 +166,12 @@ func main() {
 				tasks.GET("/:id/audit", auditHandler.ListByTask)
 				tasks.PATCH("/:id/status", taskHandler.UpdateStatus)
 				tasks.DELETE("/:id", taskHandler.Delete)
+			}
+
+			// AI Assistant routes
+			ai := protected.Group("/ai")
+			{
+				ai.POST("/suggest-task", aiHandler.SuggestTask)
 			}
 
 			// Admin-only routes
