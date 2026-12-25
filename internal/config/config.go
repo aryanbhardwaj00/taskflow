@@ -19,6 +19,7 @@ type Config struct {
 	DB       DBConfig
 	Redis    RedisConfig
 	RabbitMQ RabbitMQConfig
+	Ollama   OllamaConfig
 	JWT      JWTConfig
 }
 
@@ -54,6 +55,12 @@ type RabbitMQConfig struct {
 	MaxRetries    int
 }
 
+type OllamaConfig struct {
+	BaseURL string
+	Model   string
+	Timeout time.Duration
+}
+
 type JWTConfig struct {
 	Secret          string
 	AccessTokenTTL  time.Duration
@@ -74,7 +81,7 @@ func Load() (*Config, error) {
 			Port:              getEnv("HTTP_PORT", "8080"),
 			WorkerMetricsPort: getEnv("WORKER_METRICS_PORT", "8081"),
 			ReadTimeout:       10 * time.Second,
-			WriteTimeout:      10 * time.Second,
+			WriteTimeout:      45 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		},
 		DB: DBConfig{
@@ -96,6 +103,11 @@ func Load() (*Config, error) {
 			TaskQueueName: getEnv("RABBITMQ_TASK_QUEUE", getEnv("RABBITMQ_QUEUE", "task_events")),
 			UserQueueName: getEnv("RABBITMQ_USER_QUEUE", "user_events"),
 			MaxRetries:    getEnvAsInt("RABBITMQ_MAX_RETRIES", 3),
+		},
+		Ollama: OllamaConfig{
+			BaseURL: getEnv("OLLAMA_BASE_URL", "http://localhost:11434"),
+			Model:   getEnv("OLLAMA_MODEL", "llama3.2:3b"),
+			Timeout: getEnvAsDuration("OLLAMA_TIMEOUT", 30*time.Second),
 		},
 		JWT: JWTConfig{
 			Secret:          getEnv("JWT_SECRET", "default_dev_secret_change_in_production"),
@@ -128,6 +140,9 @@ func (c *Config) Validate() error {
 	}
 	if c.JWT.SessionTTL < c.JWT.RefreshTokenTTL {
 		return errors.New("JWT_SESSION_TTL must be greater than or equal to JWT_REFRESH_TOKEN_TTL")
+	}
+	if c.Ollama.Timeout <= 0 {
+		return errors.New("OLLAMA_TIMEOUT must be a positive duration")
 	}
 	if c.App.Env == "production" {
 		if c.JWT.Secret == "default_dev_secret_change_in_production" || len(c.JWT.Secret) < 32 {

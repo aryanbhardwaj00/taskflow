@@ -222,7 +222,7 @@ TaskFlow incorporates a dual-layer testing strategy:
 ### 1. Run In-Memory Unit Tests & Mocks
 Fast, deterministic tests executing in milliseconds without external dependencies:
 ```bash
-go test -v ./internal/service/... ./internal/middleware/... ./internal/handler/... ./internal/queue/... ./internal/outbox/...
+go test -v ./internal/service/... ./internal/middleware/... ./internal/handler/... ./internal/queue/... ./internal/outbox/... ./internal/infra/...
 ```
 
 ### 2. Run Live PostgreSQL Integration Tests
@@ -259,10 +259,78 @@ go test -tags=integration -v ./internal/repository/...
 | `GET` | `/api/v1/audit` | Bearer | List user's async task audit history (`?page=1&limit=20`) |
 | `GET` | `/api/v1/tasks/:id/audit` | Bearer | List async audit history for a task (including deleted tasks) |
 
+### AI Task Assistant Endpoint
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/api/v1/ai/suggest-task` | Bearer | Generate a validated structured task suggestion via local Ollama (does **not** persist a task) |
+
 ### Admin Endpoints
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/admin/stats` | Admin | Role-gated management portal (`HTTP 403` if unauthorized) |
+
+---
+
+## 🤖 AI Task Assistant (Local Ollama)
+
+TaskFlow includes an optional, authenticated **AI-Powered Task Assistant** that converts natural-language task descriptions into validated, structured task suggestions — without calling paid APIs or automatically saving anything to PostgreSQL.
+
+### How It Works
+1. Authenticated client calls `POST /api/v1/ai/suggest-task` with `{"description": "..."}`.
+2. `AIHandler` delegates to `AIService`, which applies a `context.WithTimeout` (`OLLAMA_TIMEOUT`, default `30s`) and keeps the prompt + JSON schema separate in `internal/service/ai_prompts.go`.
+3. `HTTPOllamaClient` (`internal/infra/ollama.go`) calls local Ollama's `POST /api/chat` endpoint with `stream: false` and a strict JSON Schema in the `format` field.
+4. `AIService` unmarshals the response into `model.TaskSuggestion` and validates every field (non-empty `title`, `priority` in `low`/`medium`/`high`, non-empty subtask titles, valid `YYYY-MM-DD` `suggested_due_date` if provided).
+5. The suggestion is returned for the user to review before creating a task via `POST /api/v1/tasks`.
+
+### Setup Local Ollama & Model
+```bash
+# 1. Install Ollama (macOS)
+brew install ollama
+
+# 2. Pull the required model
+ollama pull llama3.2:3b
+
+# 3. Ensure Ollama is running on http://localhost:11434
+ollama serve
+```
+
+### Start TaskFlow with the AI Feature
+- **Local Go run:** Uses defaults `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=llama3.2:3b`, `OLLAMA_TIMEOUT=30s`.
+  ```bash
+  go run ./cmd/api
+  ```
+- **Docker Compose:** `docker-compose.yml` configures `OLLAMA_BASE_URL=http://host.docker.internal:11434` so the API container reaches Ollama running on your host machine.
+
+### Example Request & Response
+```bash
+curl -X POST http://localhost:8080/api/v1/ai/suggest-task \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Prepare backend deployment by Friday. Configure database, set up Docker and test deployment."
+  }'
+```
+```json
+{
+  "title": "Prepare backend deployment",
+  "description": "Prepare the application for production deployment.",
+  "priority": "high",
+  "suggested_due_date": "2026-12-25",
+  "subtasks": [
+    { "title": "Configure production database" },
+    { "title": "Set up Docker" },
+    { "title": "Test deployment" }
+  ]
+}
+```
+
+### Behavior When Ollama Is Unavailable or Misbehaves
+- Existing TaskFlow endpoints continue operating normally (no hard startup dependency on Ollama).
+- `POST /api/v1/ai/suggest-task` handles failures gracefully without leaking internal error details:
+  - **`503 Service Unavailable`** — Ollama is stopped or unreachable.
+  - **`504 Gateway Timeout`** — Request exceeded `OLLAMA_TIMEOUT`.
+  - **`502 Bad Gateway`** — Model returned malformed JSON or failed struct validation (blank title, invalid priority, invalid date, or empty subtask title).
+  - **`400 Bad Request`** — Missing, blank, or overly long (>2000 chars) user `description`.
 
 ---
 
