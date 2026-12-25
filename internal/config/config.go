@@ -69,13 +69,31 @@ type JWTConfig struct {
 }
 
 func Load() (*Config, error) {
+	cfg := loadFromEnv()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// LoadWorker loads environment configuration for the background worker without
+// requiring API-only secrets such as JWT_SECRET (principle of least privilege).
+func LoadWorker() (*Config, error) {
+	cfg := loadFromEnv()
+	if err := cfg.ValidateWorker(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func loadFromEnv() *Config {
 	// Attempt to load .env file. If it doesn't exist, log and continue.
 	// In production (Docker/Kubernetes/AWS), variables are injected via the container runtime.
 	if err := godotenv.Load(); err != nil {
 		log.Println("No .env file found; using system environment variables")
 	}
 
-	cfg := &Config{
+	return &Config{
 		App: AppConfig{
 			Env:               getEnv("APP_ENV", "development"),
 			Port:              getEnv("HTTP_PORT", "8080"),
@@ -116,12 +134,14 @@ func Load() (*Config, error) {
 			SessionTTL:      getEnvAsDuration("JWT_SESSION_TTL", 30*24*time.Hour),
 		},
 	}
-	// Validate critical configuration
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
+}
 
-	return cfg, nil
+// ValidateWorker checks configuration required by the background worker process.
+func (c *Config) ValidateWorker() error {
+	if c.RabbitMQ.URL == "" {
+		return errors.New("RABBITMQ_URL must not be empty")
+	}
+	return nil
 }
 
 // Validate checks that critical configuration values meet production requirements.

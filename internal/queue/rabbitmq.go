@@ -29,6 +29,7 @@ type queueBinding struct {
 // RabbitMQClient wraps an AMQP 0-9-1 connection and manages topic exchange publishing,
 // dead-letter queues (DLQ), exponential backoff delay queues, and manual-ack consumers.
 type RabbitMQClient struct {
+	url          string
 	conn         *amqp.Connection
 	pubCh        *amqp.Channel
 	pubMu        sync.Mutex
@@ -57,6 +58,7 @@ func NewRabbitMQClient(cfg config.RabbitMQConfig) (*RabbitMQClient, error) {
 	}
 
 	client := &RabbitMQClient{
+		url:          cfg.URL,
 		conn:         conn,
 		pubCh:        ch,
 		exchangeName: cfg.ExchangeName,
@@ -197,16 +199,8 @@ func (r *RabbitMQClient) publishRaw(
 	r.pubMu.Lock()
 	defer r.pubMu.Unlock()
 
-	if r.pubCh == nil || r.pubCh.IsClosed() {
-		ch, err := r.conn.Channel()
-		if err != nil {
-			return fmt.Errorf("failed to reopen publish channel: %w", err)
-		}
-		if err := r.setupTopology(ch); err != nil {
-			ch.Close()
-			return err
-		}
-		r.pubCh = ch
+	if err := r.ensurePublishChannelLocked(); err != nil {
+		return err
 	}
 
 	if err := r.pubCh.PublishWithContext(
@@ -225,6 +219,32 @@ func (r *RabbitMQClient) publishRaw(
 		},
 	); err != nil {
 		return fmt.Errorf("failed to publish event: %w", err)
+	}
+
+	return nil
+}
+
+func (r *RabbitMQClient) ensurePublishChannelLocked() error {
+	if r.conn == nil || r.conn.IsClosed() {
+		conn, err := amqp.Dial(r.url)
+		if err != nil {
+			return fmt.Errorf("failed to reconnect to RabbitMQ: %w", err)
+		}
+		r.conn = conn
+		r.pubCh = nil
+		log.Println("Reconnected to RabbitMQ successfully.")
+	}
+
+	if r.pubCh == nil || r.pubCh.IsClosed() {
+		ch, err := r.conn.Channel()
+		if err != nil {
+			return fmt.Errorf("failed to reopen publish channel: %w", err)
+		}
+		if err := r.setupTopology(ch); err != nil {
+			_ = ch.Close()
+			return err
+		}
+		r.pubCh = ch
 	}
 
 	return nil
@@ -390,10 +410,11 @@ func (r *RabbitMQClient) Close() error {
 	}
 
 	r.pubMu.Lock()
+	defer r.pubMu.Unlock()
+
 	if r.pubCh != nil && !r.pubCh.IsClosed() {
 		_ = r.pubCh.Close()
 	}
-	r.pubMu.Unlock()
 
 	if r.conn != nil && !r.conn.IsClosed() {
 		if err := r.conn.Close(); err != nil {

@@ -24,7 +24,7 @@ import (
 const overdueSweepInterval = 30 * time.Second
 
 func main() {
-	cfg, err := config.Load()
+	cfg, err := config.LoadWorker()
 	if err != nil {
 		log.Fatalf("Worker failed to load configuration: %v\n", err)
 	}
