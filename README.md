@@ -13,7 +13,8 @@
 [![Prometheus](https://img.shields.io/badge/Prometheus-Monitoring-E6522C?style=flat-square&logo=prometheus)](https://prometheus.io)
 [![Grafana](https://img.shields.io/badge/Grafana-Dashboards-F46800?style=flat-square&logo=grafana)](https://grafana.com)
 [![CI Pipeline](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?style=flat-square&logo=githubactions)](https://github.com)
-[![AWS](https://img.shields.io/badge/AWS-EC2_Deployed-FF9900?style=flat-square&logo=amazonwebservices)](https://aws.amazon.com)
+[![Terraform](https://img.shields.io/badge/Terraform-IaC-7B42BC?style=flat-square&logo=terraform)](https://www.terraform.io)
+[![AWS](https://img.shields.io/badge/AWS-ECS_Fargate-FF9900?style=flat-square&logo=amazonwebservices)](https://aws.amazon.com)
 
 A production-style distributed task orchestration backend built with **Go**, **PostgreSQL**, **Redis**, and **RabbitMQ**, engineered according to **Clean Architecture** principles. Designed for high throughput, transactional outbox event reliability, HTTP idempotency, sub-millisecond read caching, distributed rate limiting, and zero-trust security.
 
@@ -121,6 +122,10 @@ TaskFlow enforces strict separation of concerns using **Layered Clean Architectu
 - **HTTP Retry Safety (`Idempotency-Key`):** Redis `SETNX` middleware on `POST /api/v1/tasks` prevents duplicate task creation on client retries, returning `X-Idempotent-Replayed: true` (or `409 Conflict` if in-flight).
 - **Optimistic Locking (`version` CAS):** `PATCH /api/v1/tasks/:id/status` supports optional `version` checks, returning `409 Conflict` on concurrent stale updates.
 
+### 10. Infrastructure as Code (Terraform on AWS)
+- **Full Managed AWS Stack (`terraform/`):** Declaratively provisions an internet-facing **ALB**, **ECS Fargate (ARM64 Graviton)** cluster (`api`, least-privilege `worker`, and one-shot `migrate` task), **RDS PostgreSQL 16** (TLS), **ElastiCache Redis 7**, **Amazon MQ for RabbitMQ 3.13** (`amqps://`), **ECR**, **Secrets Manager**, **CloudWatch Logs**, and 5 chained least-privilege Security Groups.
+- **Two-Phase Safe Rollout:** Starts ECS services with `app_desired_count = 0` until the Docker image is pushed and migrations run, then scales to `1` without recreating stateful data services.
+
 ---
 
 ## 📁 Project Structure
@@ -144,6 +149,7 @@ TaskFlow enforces strict separation of concerns using **Layered Clean Architectu
 ├── k8s/                        # Kubernetes manifests (Deployments, HPA, KEDA, ConfigMap, Secrets)
 ├── loadtest/                   # k6 load-testing script & benchmark instructions
 ├── migrations/                 # Idempotent versioned SQL migration scripts
+├── terraform/                  # Infrastructure as Code (AWS ECS Fargate, ALB, RDS, Redis, Amazon MQ)
 ├── .github/workflows/          # GitHub Actions CI pipeline
 ├── docker-compose.yml          # Local multi-service orchestration (Postgres, Redis, RabbitMQ, API, Worker)
 ├── dockerfile                  # Production multi-stage Alpine build (API + Worker binaries)
@@ -215,6 +221,55 @@ kubectl port-forward svc/taskflow-api 8080:8080
 
 ---
 
+## ☁️ AWS Deployment with Terraform (`terraform/`)
+
+In addition to local Docker Compose and Kubernetes, TaskFlow includes a complete **Terraform** blueprint reproducing a production-style AWS architecture in `ap-southeast-2`:
+
+- **Compute & Entry:** Internet-facing **ALB** (`:80`) → **ECS Fargate (ARM64)** (`taskflow-tf-api`, `taskflow-tf-worker` without `JWT_SECRET`, and one-shot `taskflow-tf-migrate`).
+- **Managed Data Layer:** **RDS PostgreSQL 16.11** (`sslmode=require`), **ElastiCache Redis 7.0**, and **Amazon MQ for RabbitMQ 3.13** (`amqps://:5671`).
+- **Security & Operations:** 5 chained Security Groups (`alb → app → rds/redis/mq`), **ECR** (`scan_on_push`), **Secrets Manager** (`random_password` URL-safe secrets), **IAM Execution Role** (least privilege), and **CloudWatch Logs** (7-day retention).
+
+### Quick Deploy & Teardown
+```bash
+cd terraform
+
+# 1. Authenticate AWS CLI and export temporary session creds for Terraform v5
+aws login
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CREDENTIAL_EXPIRATION
+eval "$(aws configure export-credentials --format env)"
+
+# 2. Initialize, preview, and create infrastructure (starts ECS desired_count=0)
+terraform init
+terraform plan
+terraform apply
+
+# 3. Build & push ARM64 Docker image to the new ECR repo
+export ECR_URI=$(terraform output -raw ecr_repository_url)
+aws ecr get-login-password --region ap-southeast-2 | \
+  docker login --username AWS --password-stdin "${ECR_URI%/*}"
+docker build --platform linux/arm64 -f ../dockerfile -t "${ECR_URI}:latest" ..
+docker push "${ECR_URI}:latest"
+
+# 4. Run one-shot SQL migrations inside the private VPC
+aws ecs run-task \
+  --cluster taskflow-tf-cluster \
+  --task-definition taskflow-tf-migrate \
+  --launch-type FARGATE \
+  --network-configuration "awsvpcConfiguration={subnets=[$(terraform output -raw default_subnet_id)],securityGroups=[$(terraform output -raw app_security_group_id)],assignPublicIp=ENABLED}" \
+  --region ap-southeast-2
+
+# 5. Start API + Worker (updates ONLY desired_count: 0 -> 1)
+terraform apply -var="app_desired_count=1"
+
+# 6. Verify live deployment
+curl -i "$(terraform output -raw alb_url)/health"
+
+# 7. Destroy everything in one command when done ($0/hr ongoing cost)
+terraform destroy
+```
+
+---
+
 ## 🧪 Testing Suite
 
 TaskFlow incorporates a dual-layer testing strategy:
@@ -277,7 +332,7 @@ TaskFlow includes an optional, authenticated **AI-Powered Task Assistant** that 
 
 ### How It Works
 1. Authenticated client calls `POST /api/v1/ai/suggest-task` with `{"description": "..."}`.
-2. `AIHandler` delegates to `AIService`, which applies a `context.WithTimeout` (`OLLAMA_TIMEOUT`, default `30s`) and keeps the prompt + JSON schema separate in `internal/service/ai_prompts.go`.
+2. `AIHandler` delegates to `AIService`, which applies a `context.WithTimeout` (`OLLAMA_TIMEOUT`, default `30s`), embeds a pre-computed 14-day reference calendar in the system prompt (`internal/service/ai_prompts.go`), and applies deterministic Go relative due-date safeguards (`internal/service/ai_dates.go`).
 3. `HTTPOllamaClient` (`internal/infra/ollama.go`) calls local Ollama's `POST /api/chat` endpoint with `stream: false` and a strict JSON Schema in the `format` field.
 4. `AIService` unmarshals the response into `model.TaskSuggestion` and validates every field (non-empty `title`, `priority` in `low`/`medium`/`high`, non-empty subtask titles, valid `YYYY-MM-DD` `suggested_due_date` if provided).
 5. The suggestion is returned for the user to review before creating a task via `POST /api/v1/tasks`.
@@ -330,6 +385,8 @@ curl -X POST http://localhost:8080/api/v1/ai/suggest-task \
   - **`503 Service Unavailable`** — Ollama is stopped or unreachable.
   - **`504 Gateway Timeout`** — Request exceeded `OLLAMA_TIMEOUT`.
   - **`502 Bad Gateway`** — Model returned malformed JSON or failed struct validation (blank title, invalid priority, invalid date, or empty subtask title).
+  - **`499 Client Closed Request`** — Caller canceled the request before Ollama finished.
+  - **`500 Internal Server Error`** — Unexpected client/request failure.
   - **`400 Bad Request`** — Missing, blank, or overly long (>2000 chars) user `description`.
 
 ---
